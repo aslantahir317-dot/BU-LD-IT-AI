@@ -8,9 +8,12 @@ from typing import Literal
 
 import pyautogui
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from PIL import Image
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="ROBO BOT", version="0.1.0")
+from robo_learning import choose_action, load_state, record, save_state
+
+app = FastAPI(title="ROBO BOT", version="0.2.0")
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.08
 
@@ -38,48 +41,93 @@ class Action(BaseModel):
     seconds: float = Field(default=0.2, ge=0, le=3)
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "service": "ROBO BOT", "version": "0.1.0"}
-
-
-@app.get("/screen", dependencies=[Depends(require_key)])
-def screen():
+def desktop_image() -> Image.Image:
     try:
-        image = pyautogui.screenshot()
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        return Response(content=buffer.getvalue(), media_type="image/png")
+        return pyautogui.screenshot()
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Desktop capture unavailable: {type(exc).__name__}") from exc
 
 
+def execute(command: dict) -> None:
+    kind = command.get("type")
+    if kind in {"key_down", "key_up", "press"}:
+        key = str(command.get("key") or "").lower()
+        if key not in ALLOWED_KEYS:
+            raise HTTPException(status_code=400, detail="Key is not in the allowed input list")
+        if kind == "key_down":
+            pyautogui.keyDown(key)
+        elif kind == "key_up":
+            pyautogui.keyUp(key)
+        else:
+            pyautogui.press(key)
+    elif kind == "mouse_move":
+        x, y = command.get("x"), command.get("y")
+        if not isinstance(x, int) or not isinstance(y, int):
+            raise HTTPException(status_code=400, detail="x and y are required")
+        width, height = pyautogui.size()
+        if x >= width or y >= height:
+            raise HTTPException(status_code=400, detail="Coordinates exceed screen bounds")
+        pyautogui.moveTo(x, y, duration=0.15)
+    elif kind == "mouse_click":
+        button = command.get("button", "left")
+        if button not in {"left", "right", "middle"}:
+            raise HTTPException(status_code=400, detail="Invalid mouse button")
+        pyautogui.click(button=button)
+    elif kind == "wait":
+        time.sleep(min(max(float(command.get("seconds", 0.2)), 0), 3))
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "ROBO BOT", "version": "0.2.0"}
+
+
+@app.get("/screen", dependencies=[Depends(require_key)])
+def screen():
+    image = desktop_image()
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return Response(content=buffer.getvalue(), media_type="image/png")
+
+
 @app.post("/action", dependencies=[Depends(require_key)])
 def action(command: Action):
-    try:
-        if command.type in {"key_down", "key_up", "press"}:
-            key = (command.key or "").lower()
-            if key not in ALLOWED_KEYS:
-                raise HTTPException(status_code=400, detail="Key is not in the allowed input list")
-            if command.type == "key_down":
-                pyautogui.keyDown(key)
-            elif command.type == "key_up":
-                pyautogui.keyUp(key)
-            else:
-                pyautogui.press(key)
-        elif command.type == "mouse_move":
-            if command.x is None or command.y is None:
-                raise HTTPException(status_code=400, detail="x and y are required")
-            width, height = pyautogui.size()
-            if command.x >= width or command.y >= height:
-                raise HTTPException(status_code=400, detail="Coordinates exceed screen bounds")
-            pyautogui.moveTo(command.x, command.y, duration=0.15)
-        elif command.type == "mouse_click":
-            pyautogui.click(button=command.button)
-        elif command.type == "wait":
-            time.sleep(command.seconds)
-        return {"ok": True, "action": command.type}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Desktop input unavailable: {type(exc).__name__}") from exc
+    image_before = desktop_image() if load_state().get("recording") else None
+    payload = command.model_dump()
+    execute(payload)
+    if image_before is not None and command.type in {"key_down", "key_up", "press"}:
+        record(image_before, payload)
+    return {"ok": True, "action": command.type, "recorded": image_before is not None}
+
+
+@app.post("/demo/start", dependencies=[Depends(require_key)])
+def demo_start():
+    state = load_state()
+    state["recording"] = True
+    save_state(state)
+    return {"ok": True, "recording": True, "message": "Play normally using /action to record examples."}
+
+
+@app.post("/demo/stop", dependencies=[Depends(require_key)])
+def demo_stop():
+    state = load_state()
+    state["recording"] = False
+    save_state(state)
+    return {"ok": True, "recording": False, "samples": state.get("samples", 0)}
+
+
+@app.get("/agent/status", dependencies=[Depends(require_key)])
+def agent_status():
+    state = load_state()
+    return {"recording": state.get("recording", False), "samples": state.get("samples", 0), "mode": "visual-demonstration-matching", "autonomous_loop": False}
+
+
+@app.post("/agent/step", dependencies=[Depends(require_key)])
+def agent_step():
+    if load_state().get("recording"):
+        raise HTTPException(status_code=409, detail="Stop demonstration recording before running the agent")
+    result = choose_action(desktop_image())
+    if result is None:
+        return {"ok": False, "decision": "no_confident_match", "executed": False, "message": "No similar demonstration found; stopped safely."}
+    execute(result["action"])
+    return {"ok": True, "decision": "matched_demonstration", "visual_distance": result["distance"], "executed": True, "action": result["action"]}
