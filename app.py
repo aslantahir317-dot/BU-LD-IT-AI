@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import secrets
+import threading
 import time
 from typing import Literal
 
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from robo_learning import choose_action, load_state, record, save_state
 
-app = FastAPI(title="ROBO BOT", version="0.2.0")
+app = FastAPI(title="ROBO BOT", version="0.3.0")
 pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.08
 
@@ -23,6 +24,10 @@ ALLOWED_KEYS = {
     "up", "down", "left", "right", "e", "f", "q", "r",
     "1", "2", "3", "4", "5",
 }
+_agent_stop = threading.Event()
+_agent_lock = threading.Lock()
+_agent_thread: threading.Thread | None = None
+_agent_runtime = {"running": False, "steps": 0, "last_result": "idle"}
 
 
 def require_key(x_api_key: str | None = Header(default=None)) -> None:
@@ -39,6 +44,11 @@ class Action(BaseModel):
     y: int | None = Field(default=None, ge=0, le=10000)
     button: Literal["left", "right", "middle"] = "left"
     seconds: float = Field(default=0.2, ge=0, le=3)
+
+
+class RunRequest(BaseModel):
+    max_steps: int = Field(default=20, ge=1, le=100)
+    interval_seconds: float = Field(default=0.5, ge=0.25, le=2.0)
 
 
 def desktop_image() -> Image.Image:
@@ -77,9 +87,33 @@ def execute(command: dict) -> None:
         time.sleep(min(max(float(command.get("seconds", 0.2)), 0), 3))
 
 
+def _agent_worker(max_steps: int, interval_seconds: float) -> None:
+    try:
+        for index in range(max_steps):
+            if _agent_stop.is_set():
+                _agent_runtime["last_result"] = "stopped_by_user"
+                break
+            match = choose_action(desktop_image())
+            if match is None:
+                _agent_runtime["last_result"] = "no_confident_visual_match"
+                break
+            execute(match["action"])
+            _agent_runtime["steps"] = index + 1
+            _agent_runtime["last_result"] = "running"
+            if _agent_stop.wait(interval_seconds):
+                _agent_runtime["last_result"] = "stopped_by_user"
+                break
+        else:
+            _agent_runtime["last_result"] = "step_limit_reached"
+    except Exception as exc:
+        _agent_runtime["last_result"] = f"stopped_on_error:{type(exc).__name__}"
+    finally:
+        _agent_runtime["running"] = False
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "ROBO BOT", "version": "0.2.0"}
+    return {"status": "ok", "service": "ROBO BOT", "version": "0.3.0"}
 
 
 @app.get("/screen", dependencies=[Depends(require_key)])
@@ -105,7 +139,7 @@ def demo_start():
     state = load_state()
     state["recording"] = True
     save_state(state)
-    return {"ok": True, "recording": True, "message": "Play normally using /action to record examples."}
+    return {"ok": True, "recording": True, "message": "Examples are captured only for keyboard actions sent through /action."}
 
 
 @app.post("/demo/stop", dependencies=[Depends(require_key)])
@@ -119,15 +153,47 @@ def demo_stop():
 @app.get("/agent/status", dependencies=[Depends(require_key)])
 def agent_status():
     state = load_state()
-    return {"recording": state.get("recording", False), "samples": state.get("samples", 0), "mode": "visual-demonstration-matching", "autonomous_loop": False}
+    return {
+        "recording": state.get("recording", False),
+        "samples": state.get("samples", 0),
+        "mode": "bounded-visual-demonstration-loop",
+        **_agent_runtime,
+    }
 
 
 @app.post("/agent/step", dependencies=[Depends(require_key)])
 def agent_step():
     if load_state().get("recording"):
         raise HTTPException(status_code=409, detail="Stop demonstration recording before running the agent")
+    if _agent_runtime["running"]:
+        raise HTTPException(status_code=409, detail="Agent loop is already running")
     result = choose_action(desktop_image())
     if result is None:
         return {"ok": False, "decision": "no_confident_match", "executed": False, "message": "No similar demonstration found; stopped safely."}
     execute(result["action"])
     return {"ok": True, "decision": "matched_demonstration", "visual_distance": result["distance"], "executed": True, "action": result["action"]}
+
+
+@app.post("/agent/run", dependencies=[Depends(require_key)])
+def agent_run(request: RunRequest):
+    global _agent_thread
+    if load_state().get("recording"):
+        raise HTTPException(status_code=409, detail="Stop demonstration recording before running the agent")
+    with _agent_lock:
+        if _agent_runtime["running"]:
+            raise HTTPException(status_code=409, detail="Agent loop is already running")
+        _agent_stop.clear()
+        _agent_runtime.update({"running": True, "steps": 0, "last_result": "starting"})
+        _agent_thread = threading.Thread(
+            target=_agent_worker,
+            args=(request.max_steps, request.interval_seconds),
+            daemon=True,
+        )
+        _agent_thread.start()
+    return {"ok": True, "started": True, "max_steps": request.max_steps, "interval_seconds": request.interval_seconds}
+
+
+@app.post("/agent/stop", dependencies=[Depends(require_key)])
+def agent_stop():
+    _agent_stop.set()
+    return {"ok": True, "stop_requested": True}
