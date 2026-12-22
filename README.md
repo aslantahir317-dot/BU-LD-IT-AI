@@ -1,42 +1,49 @@
 # ROBO BOT
 
-A personal computer-use agent prototype. The first milestone is a visible, authenticated desktop controller that can capture its own screen and perform a small allowlist of keyboard and mouse actions.
+A desktop game-agent prototype that learns simple keyboard behavior from demonstrations and replays a matching action when the current screen looks similar.
 
-## Current scope
-- FastAPI control service
-- API-key authentication
-- Screenshot endpoint
-- Allowlisted keyboard and mouse actions
-- No exploit, anti-cheat bypass, or game-memory modification
+## Features
+- Authenticated FastAPI desktop controller
+- Live screenshot endpoint
+- Allowlisted keyboard and mouse controls
+- Demonstration recording through the controller
+- Visual nearest-example matching for a single agent step
+- Safe stop when no close visual match is found
 
-## Requirements
-- Python 3.11+
-- A desktop session with a display (Windows, macOS, or Linux/X11)
-- Install dependencies: `pip install -r requirements.txt`
-
-## Run
-Set an API key before starting:
+## Setup
+Requires Python 3.11+ and a real graphical desktop session (Windows, macOS, or Linux/X11).
 
 ```bash
-export ROBO_BOT_API_KEY="replace-with-a-long-random-secret"
+pip install -r requirements.txt
+export ROBO_BOT_API_KEY="use-a-long-random-secret"
 uvicorn app:app --host 127.0.0.1 --port 8765
 ```
 
-On Windows PowerShell:
-
+PowerShell:
 ```powershell
-$env:ROBO_BOT_API_KEY="replace-with-a-long-random-secret"
+$env:ROBO_BOT_API_KEY="use-a-long-random-secret"
 python -m uvicorn app:app --host 127.0.0.1 --port 8765
 ```
 
-Open `http://127.0.0.1:8765/docs` on the same computer. Send the key in the `X-API-Key` header.
+Open `http://127.0.0.1:8765/docs` locally and set the `X-API-Key` header.
 
-## API
-- `GET /health` — service status
-- `GET /screen` — current desktop screenshot (PNG)
-- `POST /action` — allowlisted key/mouse action
+## Learning workflow
+1. Call `POST /demo/start`.
+2. Play normally and send keyboard actions through `POST /action`. Each keyboard action is paired with the screen observed just before it.
+3. Call `POST /demo/stop`.
+4. Call `POST /agent/step` to try one visual match and action.
+5. Check `GET /agent/status` for the number of examples.
 
-The service intentionally does not expose shell execution or arbitrary scripts. Keep it bound to localhost until a separately secured remote tunnel or private network is configured.
+## Endpoints
+- `GET /health`
+- `GET /screen`
+- `POST /action`
+- `POST /demo/start`
+- `POST /demo/stop`
+- `GET /agent/status`
+- `POST /agent/step`
 
-## Important
-GitHub stores the source code; it does not provide a persistent graphical computer. A separate desktop/cloud-VM host is required for continuous game sessions. Roblox gameplay automation must use ordinary visible controls and comply with the game's rules.
+## Honest limitations
+This is an early imitation-learning prototype, not a human-level player. It matches low-resolution visual hashes and reuses a demonstrated key action; it does not understand arbitrary game scenes, learn general strategies, or continuously play by itself. A future version needs a vision-language model, temporal gameplay state, reward feedback, and a continuously running agent loop. It has not been tested against Roblox games.
+
+GitHub stores source code; it does not provide a persistent graphical PC. A separate desktop/cloud VM with a display is required. Use only ordinary visible controls and follow each game's rules. Do not share account passwords or session cookies with this service.
